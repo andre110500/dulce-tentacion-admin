@@ -5,7 +5,7 @@ import iceCreamTubIcon3 from "../assets/3.png";
 import iceCreamTubIcon4 from "../assets/4.png";
 import DiscountCombosSection from "./DiscountCombosSection";
 
-export default function IceCreamMenu({ data, discounts = [], menuId }) {
+export default function IceCreamMenu({ data, discounts = [] as any[], menuId }) {
   const iconsByFlavours = {
     2: iceCreamTubIcon2,
     3: iceCreamTubIcon3,
@@ -20,7 +20,8 @@ export default function IceCreamMenu({ data, discounts = [], menuId }) {
     return product.type === "add-on" && !product.outOfStock;
   });
 
-  const combos = discounts.map((discount) => {
+  // Los descuentos con active === false no se muestran en la seccion de combos.
+  const combos = discounts.filter((d) => d.active !== false).map((discount) => {
     const product = data.find((p) => p._id === discount.productId);
     const originalPrice = product ? product.price * discount.quantity : 0;
     const discountedPrice = originalPrice - discount.value;

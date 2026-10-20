@@ -168,6 +168,11 @@ type DiscountCombosSectionProps = {
 export default function DiscountCombosSection({
   combos,
 }: DiscountCombosSectionProps) {
+  // Si no hay combos (por ejemplo, todos los descuentos estan inactivos) no se muestra la seccion.
+  if (!combos || combos.length === 0) {
+    return null;
+  }
+
   return (
     <section className="discount-combos" aria-label="Combos con descuento">
       <div className="discount-combos__card">

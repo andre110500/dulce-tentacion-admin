@@ -9,7 +9,8 @@ export default function IceCreamMenuKiosk({ data, discounts = [] as any[], menuI
   const iceCream = data.filter((p) => p.type === "ice-cream" && !p.outOfStock);
   const addOns = data.filter((p) => p.type === "add-on" && !p.outOfStock);
 
-  const combos = discounts.map((discount) => {
+  // Los descuentos con active === false no se muestran en la seccion de combos.
+  const combos = discounts.filter((d) => d.active !== false).map((discount) => {
     const product = data.find((p) => p._id === discount.productId);
     const originalPrice = product ? product.price * discount.quantity : 0;
     const parts = discount.name.split(/\s+/);
