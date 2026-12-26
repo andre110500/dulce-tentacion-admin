@@ -5,10 +5,12 @@
   MenuUploadSection con soporte para captura de pantalla y subida automática cuando los datos cambian.
 */
 
-import { useLayoutEffect, useRef, useContext, useMemo } from "react";
+import { useEffect, useLayoutEffect, useRef, useContext, useMemo, useState } from "react";
 // useLayoutEffect: dispara la subida automatica apenas el DOM se actualiza con nuevos datos.
+// useEffect (NUEVO): consulta al montar el admin si las imagenes de Cloudinary estan sincronizadas.
 // useRef: isFirstRender flag para saltear el primer render (Strict Mode).
 // useContext: lee dbItemsArr del ItemsContext que Section provee a sus hijos.
+// useState (NUEVO): guarda hashes remotos, errores y estado del boton de subida manual.
 
 import { toast } from "react-toastify";
 // toast: notificaciones de exito/error de la subida automatica del menu.
@@ -43,6 +45,24 @@ const entityMenuMap: Record<string, string[]> = {
   "__no_type__": ["flavours-menu-1", "flavours-menu-2"],
 };
 
+// NUEVO: genera una firma corta y deterministica del contenido que produce el menu.
+// Se guarda en Cloudinary junto a cada imagen; si los datos actuales producen otra firma,
+// el admin muestra que la imagen publicada esta desincronizada.
+// No hace falta un hash criptografico: djb2 es simple, sincronico y suficiente para comparar.
+const createMenuHash = (dataSource, menuDiscounts) => {
+  const serialized = JSON.stringify({
+    data: dataSource || [],
+    discounts: menuDiscounts || [],
+  });
+
+  let hash = 5381;
+  for (let i = 0; i < serialized.length; i++) {
+    hash = ((hash << 5) + hash + serialized.charCodeAt(i)) | 0;
+  }
+
+  return (hash >>> 0).toString(36);
+};
+
 export function MenuContent({ menuIds, MenuComponent, KioskMenuComponent, menuPages, chunkSize, columns, templateImg, discountsList, productsData }) {
   // menuIds: ej. ["ice-cream-menu"], determina que IDs de menu se generan/suben.
   // MenuComponent: componente React que se renderiza dentro de MenuUploadSection.
@@ -73,12 +93,24 @@ export function MenuContent({ menuIds, MenuComponent, KioskMenuComponent, menuPa
 
   // Descuentos del menu. En la pagina Descuentos salen del contexto (siempre frescos tras editar).
   // Se filtran por tipo ice-cream igual que en IceCreamPage.
-  const menuDiscounts = usesProductsData
-    ? (dbItemsArr || []).filter((d) => !d.outOfStock && d.type === "ice-cream")
-    : discountsList;
+  // NUEVO: memoizamos menuDiscounts para que los re-renders locales de sincronizacion no creen
+  // un array nuevo y vuelvan a disparar por error la subida automatica.
+  const menuDiscounts = useMemo(
+    () =>
+      usesProductsData
+        ? (dbItemsArr || []).filter((d) => !d.outOfStock && d.type === "ice-cream")
+        : discountsList,
+    [usesProductsData, dbItemsArr, discountsList]
+  );
 
   // Fuente de cambios a vigilar para la subida automatica.
   const dataSource = menuProducts;
+
+  // NUEVO: firma de los datos actuales del menu; se compara contra la guardada en Cloudinary.
+  const menuHash = useMemo(
+    () => createMenuHash(dataSource, menuDiscounts),
+    [dataSource, menuDiscounts]
+  );
 
   // Filtra productos agotados y lo usa tanto para computar paginas como para pasar los datos.
   const filtered = dataSource?.filter((product) => !product.outOfStock) || [];
@@ -135,6 +167,12 @@ export function MenuContent({ menuIds, MenuComponent, KioskMenuComponent, menuPa
     ? pages.map((_, i) => `${menuIds[0]}-${i + 1}`)
     : menuIds;
 
+  // NUEVO: cada menu tiene dos copias en Cloudinary (vertical y kiosk). Ambas deben estar
+  // sincronizadas con los datos actuales, por eso las verificamos y mostramos por separado.
+  const menuAssetIds = resolvedMenuIds.flatMap((id) => [id, `kiosk-${id}`]);
+  // NUEVO: clave estable para ejecutar la verificacion inicial sin repetirla en cada render.
+  const menuAssetIdsKey = menuAssetIds.join("|");
+
   const isFirstRender = useRef(true);
   // isFirstRender: evita la subida automatica en el primer render (incluye el re-monte de Strict Mode).
 
@@ -145,19 +183,84 @@ export function MenuContent({ menuIds, MenuComponent, KioskMenuComponent, menuPa
   // prevDiscountsRef: guarda la lista de descuentos del menu anterior para detectar cambios en ella
   // (relevante en la pagina Descuentos, donde los productos no cambian al editar un descuento).
 
+  // NUEVO: hashes que estan guardados actualmente en Cloudinary, indexados por ID de imagen.
+  const [remoteMenuHashes, setRemoteMenuHashes] = useState<Record<string, string | null>>({});
+  // NUEVO: evita mostrar la barra de desincronizacion antes de terminar la verificacion inicial.
+  const [isSyncChecked, setIsSyncChecked] = useState(false);
+  // NUEVO: error persistente si falla la verificacion o una subida manual/automatica.
+  const [syncError, setSyncError] = useState<string | null>(null);
+  // NUEVO: deshabilita el boton mientras se esta haciendo una subida manual.
+  const [isManualUploading, setIsManualUploading] = useState(false);
+
+  // NUEVO: al montar MenuContent (y si cambian los IDs de menu), consulta en Cloudinary el
+  // hash guardado de cada copia vertical/kiosk. Si no coincide con menuHash, esta desincronizada.
+  useEffect(() => {
+    if (!menuAssetIdsKey) return;
+
+    // Evita actualizar estado si el componente se desmonta antes de que responda el fetch.
+    let cancelled = false;
+    const ids = menuAssetIdsKey.split("|");
+
+    const checkMenuSync = async () => {
+      try {
+        const entries = await Promise.all(
+          ids.map(async (id) => {
+            const response = await fetch(
+              `/.netlify/functions/upload-menu?id=${encodeURIComponent(id)}`
+            );
+
+            if (!response.ok) {
+              throw new Error(`No se pudo verificar el menu ${id} (${response.status})`);
+            }
+
+            const data = await response.json();
+            return [id, data.hash || null] as const;
+          })
+        );
+
+        if (!cancelled) {
+          setRemoteMenuHashes(Object.fromEntries(entries));
+          setSyncError(null);
+          setIsSyncChecked(true);
+        }
+      } catch (error) {
+        if (!cancelled) {
+          console.error("No se pudo verificar la sincronizacion de menus:", error);
+          setSyncError(
+            "No se pudo verificar la sincronización con Cloudinary. Probá subir los menús manualmente."
+          );
+          // Aunque falle la verificacion, habilitamos la barra para ofrecer la subida manual.
+          setIsSyncChecked(true);
+        }
+      }
+    };
+
+    checkMenuSync();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [menuAssetIdsKey]);
+
   const uploadMenus = async (idsToUpload = resolvedMenuIds) => {
     // Itera sobre cada menuId (resuelto) y genera+sube cada menu llamando a generateAndUploadMenu.
     // Con chunkSize activo, esto sube tantas imagenes como hojas tenga el menu.
     // idsToUpload: opcional, permite filtrar solo los menus afectados por el cambio.
     for (const id of idsToUpload) {
-      await generateAndUploadMenu(id);
+      // NUEVO: envia la firma de los datos actuales para guardarla en Cloudinary.
+      await generateAndUploadMenu(id, menuHash);
+      // NUEVO: solo si la subida termino bien, esa copia queda sincronizada con menuHash.
+      setRemoteMenuHashes((prev) => ({ ...prev, [id]: menuHash }));
     }
   };
 
   const uploadKioskMenus = async (idsToUpload = resolvedMenuIds) => {
     // Genera versiones landscape (1366x768) de cada menu y las sube con prefijo kiosk-.
     for (const id of idsToUpload) {
-      await generateAndUploadKioskMenu(id);
+      // NUEVO: envia la misma firma de datos para la copia kiosk.
+      await generateAndUploadKioskMenu(id, menuHash);
+      // NUEVO: actualiza el estado solo despues de una subida kiosk exitosa.
+      setRemoteMenuHashes((prev) => ({ ...prev, [`kiosk-${id}`]: menuHash }));
     }
   };
 
@@ -267,6 +370,9 @@ export function MenuContent({ menuIds, MenuComponent, KioskMenuComponent, menuPa
 
     console.log("Auto-upload: affected types", [...affectedTypes], "→ menu IDs", [...affectedMenuIds], "→ filtered", idsToUpload);
 
+    // NUEVO: al empezar un nuevo intento automatico limpiamos el error persistente anterior.
+    setSyncError(null);
+
     // Ejecuta la subida solo de los menus filtrados (vertical + kiosk landscape).
     Promise.all([
       uploadMenus(idsToUpload),
@@ -277,16 +383,68 @@ export function MenuContent({ menuIds, MenuComponent, KioskMenuComponent, menuPa
       })
       .catch((err) => {
         console.error("Auto-upload failed:", err);
-        toast.error(`No se pudo actualizar el menú automáticamente (${idsToUpload.join(", ")})`);
+        const message = `No se pudo actualizar el menú automáticamente (${idsToUpload.join(", ")})`;
+        // NUEVO: ademas del toast temporal, dejamos el error visible hasta que se reintente.
+        setSyncError(`${message}. Probá subir los menús manualmente.`);
+        toast.error(message);
       });
 
   }, [dataSource, menuDiscounts]);
   // Se re-ejecuta cuando cambia la fuente de datos (productos del menu) o los descuentos del menu.
 
+  // NUEVO: subida manual: sube TODAS las copias (vertical + kiosk) de esta seccion
+  // para asegurar que cualquier imagen desincronizada quede al dia con la firma actual.
+  const handleManualUpload = async () => {
+    setSyncError(null);
+    setIsManualUploading(true);
+
+    try {
+      await Promise.all([
+        uploadMenus(resolvedMenuIds),
+        uploadKioskMenus(resolvedMenuIds),
+      ]);
+      setIsSyncChecked(true);
+      toast.success("Menús subidos manualmente");
+    } catch (error) {
+      console.error("Manual upload failed:", error);
+      const message = "No se pudieron subir los menús. Intentá nuevamente.";
+      // NUEVO: el error queda persistente en la barra de estado hasta el proximo intento.
+      setSyncError(message);
+      toast.error(message);
+    } finally {
+      setIsManualUploading(false);
+    }
+  };
+
+  // NUEVO: copias cuya firma remota no coincide con la firma actual de los datos.
+  const desyncedAssetIds = isSyncChecked
+    ? menuAssetIds.filter((id) => remoteMenuHashes[id] !== menuHash)
+    : [];
+  // NUEVO: la barra se muestra ante desincronizacion o error, y solo desaparece cuando todo
+  // vuelve a estar verificado/sincronizado.
+  const showSyncBanner =
+    isSyncChecked && (Boolean(syncError) || desyncedAssetIds.length > 0);
+
   return (
     // Renderiza el contenedor de menus con tantas instancias de MenuUploadSection como paginas tenga.
     // Con chunkSize activo, cada pagina recibe un slice diferente de datos y un menuId unico.
     <>
+    {/* NUEVO: aviso persistente con boton de subida manual para recuperar la sincronizacion. */}
+    {showSyncBanner && (
+      <div className="menu-sync-warning" role="alert">
+        <p>
+          {syncError ||
+            `Menús desincronizados con Cloudinary: ${desyncedAssetIds.join(", ")}`}
+        </p>
+        <button
+          type="button"
+          onClick={handleManualUpload}
+          disabled={isManualUploading}
+        >
+          {isManualUploading ? "Subiendo..." : "Subir menús"}
+        </button>
+      </div>
+    )}
     <div className="menu-container">
       {pages.map((page, index) => {
         // Con chunkSize usa los grupos pre-empaquetados; sin chunkSize pasa todo.

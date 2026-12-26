@@ -17,6 +17,27 @@ const readRequestBody = (req) =>
     req.on("error", reject);
   });
 
+// NUEVO: normaliza el error de Cloudinary para leer el codigo HTTP y el mensaje tanto si
+// vienen en el error raiz como anidados en error.error (por ejemplo, recurso no encontrado 404).
+const getCloudinaryErrorInfo = (error) => {
+  if (!error || typeof error !== "object") {
+    return { httpCode: undefined, message: String(error) };
+  }
+
+  const cloudinaryError = error as {
+    http_code?: unknown;
+    message?: unknown;
+    error?: { http_code?: unknown; message?: unknown };
+  };
+
+  return {
+    httpCode: cloudinaryError.http_code ?? cloudinaryError.error?.http_code,
+    message: String(
+      cloudinaryError.error?.message || cloudinaryError.message || "Error de Cloudinary"
+    ),
+  };
+};
+
 const maskSensitiveText = (value) =>
   String(value).replace(/api_key\s+["']?[^"'\s,}]+/gi, "api_key [hidden]");
 
@@ -76,6 +97,79 @@ export default defineConfig(({ mode }) => {
               url: req.url,
             });
 
+            // NUEVO: en desarrollo tambien respondemos GET para consultar el hash guardado en
+            // Cloudinary. Debe coincidir con el comportamiento de netlify/functions/upload-menu.js.
+            if (req.method === "GET") {
+              try {
+                if (
+                  !env.CLOUDINARY_CLOUD_NAME ||
+                  !env.CLOUDINARY_API_KEY ||
+                  !env.CLOUDINARY_API_SECRET
+                ) {
+                  res.statusCode = 500;
+                  res.setHeader("Content-Type", "application/json");
+                  res.end(JSON.stringify({
+                    error: "Cloudinary no está configurado. Agrega CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY y CLOUDINARY_API_SECRET en .env.development",
+                  }));
+                  return;
+                }
+
+                cloudinary.config({
+                  cloud_name: env.CLOUDINARY_CLOUD_NAME,
+                  api_key: env.CLOUDINARY_API_KEY,
+                  api_secret: env.CLOUDINARY_API_SECRET,
+                });
+
+                // El middleware recibe la URL relativa a la ruta base; el id llega como ?id=...
+                const requestUrl = new URL(req.url || "/", "http://localhost");
+                const id = requestUrl.searchParams.get("id");
+
+                if (!id) {
+                  res.statusCode = 400;
+                  res.setHeader("Content-Type", "application/json");
+                  res.end(JSON.stringify({ error: "No id provided" }));
+                  return;
+                }
+
+                try {
+                  const resource = await cloudinary.api.resource(`menu-${id}`);
+                  const hash = resource.context?.custom?.menuHash || null;
+
+                  res.setHeader("Content-Type", "application/json");
+                  res.end(JSON.stringify({ hash }));
+                } catch (error) {
+                  const errorInfo = getCloudinaryErrorInfo(error);
+
+                  // Si la imagen todavia no existe en Cloudinary, devolvemos hash null
+                  // para que el admin la marque como desincronizada (igual que en produccion).
+                  if (errorInfo.httpCode === 404) {
+                    res.setHeader("Content-Type", "application/json");
+                    res.end(JSON.stringify({ hash: null }));
+                    return;
+                  }
+
+                  // Log limpio: no imprimimos el error completo para no exponer credenciales.
+                  console.error("[upload-menu:local] Hash check failed", {
+                    httpCode: errorInfo.httpCode,
+                    message: errorInfo.message,
+                  });
+
+                  res.statusCode = 500;
+                  res.setHeader("Content-Type", "application/json");
+                  res.end(JSON.stringify({ error: errorInfo.message }));
+                  return;
+                }
+              } catch (error) {
+                const details = getErrorDetails(error);
+                console.error("[upload-menu:local] Hash check failed", { message: details.message });
+
+                res.statusCode = 500;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ error: details.message }));
+              }
+              return;
+            }
+
             if (req.method !== "POST") {
               console.log("[upload-menu:local] Rejected method", req.method);
               res.statusCode = 405;
@@ -116,7 +210,8 @@ export default defineConfig(({ mode }) => {
               });
 
               const parsedBody = JSON.parse(rawBody);
-              const { image, id } = parsedBody;
+              // NUEVO: leemos tambien hash para guardarlo en el context de Cloudinary.
+              const { image, id, hash } = parsedBody;
               const imagePrefix =
                 typeof image === "string" ? image.slice(0, 40) : "";
 
@@ -129,6 +224,8 @@ export default defineConfig(({ mode }) => {
                 imagePrefix,
                 id,
                 publicId: `menu-${id}`,
+                // NUEVO: solo para diagnostico local, nunca se muestra el binario de la imagen.
+                hash: hash || null,
               };
 
               console.log("[upload-menu:local] Parsed body", uploadDebug);
@@ -145,11 +242,18 @@ export default defineConfig(({ mode }) => {
                 publicId: `menu-${id}`,
               });
 
-              const result = await cloudinary.uploader.upload(image, {
+              // NUEVO: si el cliente envia hash, se guarda en Cloudinary context junto a la imagen.
+              const uploadOptions: Record<string, unknown> = {
                 public_id: `menu-${id}`,
                 overwrite: true,
                 invalidate: true,
-              });
+              };
+
+              if (hash) {
+                uploadOptions.context = `menuHash=${hash}`;
+              }
+
+              const result = await cloudinary.uploader.upload(image, uploadOptions);
 
               console.log("[upload-menu:local] Upload success", {
                 publicId: result.public_id,

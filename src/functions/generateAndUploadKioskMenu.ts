@@ -3,7 +3,9 @@ import html2canvas from "html2canvas";
 const KIOSK_WIDTH = 1366;
 const KIOSK_HEIGHT = 768;
 
-export async function generateAndUploadKioskMenu(menuId: string) {
+// NUEVO: menuHash es la firma de los datos actuales del menu; se envia al backend para
+// guardarla en Cloudinary y poder detectar despues si la imagen publicada esta desactualizada.
+export async function generateAndUploadKioskMenu(menuId: string, menuHash: string) {
     const kioskId = `kiosk-${menuId}`;
     console.log("Generating kiosk image for:", kioskId);
 
@@ -53,6 +55,8 @@ export async function generateAndUploadKioskMenu(menuId: string) {
                             body: JSON.stringify({
                                 image: reader.result,
                                 id: kioskId,
+                                // NUEVO: guarda la firma de los datos junto a la imagen kiosk subida.
+                                hash: menuHash,
                             }),
                         });
 

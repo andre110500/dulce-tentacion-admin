@@ -1,6 +1,8 @@
 import html2canvas from "html2canvas";
 
-export async function generateAndUploadMenu(menuId: string) {
+// NUEVO: menuHash es la firma de los datos actuales del menu; se envia al backend para
+// guardarla en Cloudinary y poder detectar despues si la imagen publicada esta desactualizada.
+export async function generateAndUploadMenu(menuId: string, menuHash: string) {
     console.log("Generating image for:", menuId);
 
     const element = document.getElementById(menuId);
@@ -26,6 +28,8 @@ export async function generateAndUploadMenu(menuId: string) {
                         body: JSON.stringify({
                             image: reader.result,
                             id: menuId,
+                            // NUEVO: guarda la firma de los datos junto a la imagen subida.
+                            hash: menuHash,
                         }),
                     });
 
